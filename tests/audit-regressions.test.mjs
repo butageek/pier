@@ -2,8 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import net from "node:net";
+import Database from "better-sqlite3";
 import { normalizeTileUrl, validateHttpUrl, urlOrigin, safeHref } from "../src/lib/url.ts";
 import { imageCandidates, resolveIcon, iconUrl } from "../src/lib/icons.ts";
+import { reconcileTilesInDb } from "../src/lib/reconcile.ts";
 
 test("normalizeTileUrl allows safe web/mail URLs and blocks dangerous schemes", () => {
   assert.equal(normalizeTileUrl("https://git.example.com"), "https://git.example.com");
@@ -134,5 +136,99 @@ test("pier-agent enforces header-only auth and GET/HEAD methods", async () => {
     assert.equal(post.status, 405);
   } finally {
     proc.kill("SIGTERM");
+  }
+});
+
+function createTestDb() {
+  const db = new Database(":memory:");
+  db.pragma("foreign_keys = ON");
+  db.exec(`
+    CREATE TABLE devices (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      host TEXT NOT NULL
+    );
+    CREATE TABLE tiles (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      url TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      group_name TEXT NOT NULL DEFAULT '',
+      icon TEXT NOT NULL DEFAULT '',
+      device_id INTEGER REFERENCES devices(id) ON DELETE CASCADE,
+      container_id TEXT,
+      container_image TEXT NOT NULL DEFAULT '',
+      container_state TEXT NOT NULL DEFAULT '',
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      hidden INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE UNIQUE INDEX idx_tiles_device_endpoint
+      ON tiles(device_id, container_id, url)
+      WHERE device_id IS NOT NULL AND container_id IS NOT NULL;
+  `);
+  db.prepare("INSERT INTO devices (id, name, host) VALUES (1, 'Synology', '192.168.8.21')").run();
+  return db;
+}
+
+test("reconcileTilesInDb preserves hidden state & customizations across container redeploys and scheme flips", () => {
+  const db = createTestDb();
+  try {
+    // Initial scan discovers pier, pier-agent, and multi-port syncthing
+    const first = reconcileTilesInDb(db, 1, "Synology", [
+      { containerId: "cid-pier-v1", url: "http://192.168.8.21:3000", title: "pier", icon: "pier", image: "ghcr.io/butageek/pier:0.6.0", state: "running" },
+      { containerId: "cid-agent-v1", url: "http://192.168.8.21:8280", title: "pier-agent", icon: "", image: "ghcr.io/butageek/pier-agent:0.6.0", state: "running" },
+      { containerId: "cid-sync-v1", url: "https://192.168.8.21:8384", title: "syncthing:8384", icon: "syncthing", image: "syncthing/syncthing", state: "running" },
+      { containerId: "cid-sync-v1", url: "https://192.168.8.21:22000", title: "syncthing:22000", icon: "syncthing", image: "syncthing/syncthing", state: "running" },
+      { containerId: "cid-gone-v1", url: "http://192.168.8.21:9999", title: "temp", icon: "", image: "nginx", state: "running" },
+    ]);
+    assert.deepEqual({ created: first.created, updated: first.updated, removed: first.removed }, { created: 5, updated: 0, removed: 0 });
+
+    // User hides pier, pier-agent, and syncthing:22000, and customizes syncthing:8384
+    db.prepare("UPDATE tiles SET hidden = 1 WHERE url IN ('http://192.168.8.21:3000', 'http://192.168.8.21:8280', 'https://192.168.8.21:22000')").run();
+    db.prepare("UPDATE tiles SET title = 'My Sync', icon = 'upload:custom.png', description = 'Files', sort_order = 5 WHERE url = 'https://192.168.8.21:8384'").run();
+
+    const beforeIds = new Map(
+      db.prepare("SELECT id, url FROM tiles").all().map((r) => [r.url, r.id])
+    );
+
+    // Redeploy: containers get brand-new container_ids; syncthing:8384 flips scheme transiently; temp container removed
+    const second = reconcileTilesInDb(db, 1, "Synology", [
+      { containerId: "cid-pier-v2", url: "http://192.168.8.21:3000", title: "pier", icon: "pier", image: "ghcr.io/butageek/pier:0.6.1", state: "running" },
+      { containerId: "cid-agent-v2", url: "http://192.168.8.21:8280", title: "pier-agent", icon: "", image: "ghcr.io/butageek/pier-agent:0.6.1", state: "running" },
+      { containerId: "cid-sync-v2", url: "http://192.168.8.21:8384", title: "syncthing:8384", icon: "syncthing", image: "syncthing/syncthing:2", state: "running" },
+      { containerId: "cid-sync-v2", url: "https://192.168.8.21:22000", title: "syncthing:22000", icon: "syncthing", image: "syncthing/syncthing:2", state: "running" },
+    ]);
+    assert.deepEqual({ created: second.created, updated: second.updated, removed: second.removed }, { created: 0, updated: 4, removed: 1 });
+
+    const rows = db.prepare("SELECT id, title, url, icon, description, sort_order, hidden, container_id, container_image FROM tiles ORDER BY id").all();
+    assert.equal(rows.length, 4);
+
+    const pierRow = rows.find((r) => r.url === "http://192.168.8.21:3000");
+    assert.equal(pierRow.id, beforeIds.get("http://192.168.8.21:3000"));
+    assert.equal(pierRow.hidden, 1);
+    assert.equal(pierRow.container_id, "cid-pier-v2");
+    assert.equal(pierRow.container_image, "ghcr.io/butageek/pier:0.6.1");
+
+    const agentRow = rows.find((r) => r.url === "http://192.168.8.21:8280");
+    assert.equal(agentRow.id, beforeIds.get("http://192.168.8.21:8280"));
+    assert.equal(agentRow.hidden, 1);
+    assert.equal(agentRow.container_id, "cid-agent-v2");
+
+    const syncUi = rows.find((r) => r.url === "http://192.168.8.21:8384");
+    assert.equal(syncUi.id, beforeIds.get("https://192.168.8.21:8384"));
+    assert.equal(syncUi.hidden, 0);
+    assert.equal(syncUi.title, "My Sync");
+    assert.equal(syncUi.icon, "upload:custom.png");
+    assert.equal(syncUi.description, "Files");
+    assert.equal(syncUi.sort_order, 5);
+    assert.equal(syncUi.container_id, "cid-sync-v2");
+
+    const syncData = rows.find((r) => r.url === "https://192.168.8.21:22000");
+    assert.equal(syncData.id, beforeIds.get("https://192.168.8.21:22000"));
+    assert.equal(syncData.hidden, 1);
+    assert.equal(syncData.container_id, "cid-sync-v2");
+  } finally {
+    db.close();
   }
 });
