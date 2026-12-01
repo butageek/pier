@@ -17,15 +17,20 @@ services:
       - "3000:3000"
     volumes:
       - ./data:/app/data
+    # Security note: Pier has no built-in login. Keep it on a trusted LAN/VPN,
+    # or place it behind an authenticating reverse proxy (Authelia, Authentik,
+    # Cloudflare Access) before exposing it to the internet.
+    #
     # Out of the box Pier runs as the container's unprivileged `node` user
-    # (uid 100) and fixes ./data ownership on startup — nothing to configure.
+    # (uid 1000, gid 1000) and fixes ./data ownership on startup — nothing to
+    # configure.
     #
     # Want ./data owned by YOUR account on the host (handy on a NAS/Synology,
     # so you can browse, edit and back up the files directly)? Find your ids
     # with `id -u` and `id -g`, then uncomment and fill them in:
     #environment:
-    #  PUID: "1026"   # <- your user id    (default: 100)
-    #  PGID: "100"    # <- your group id   (default: 100)
+    #  PUID: "1026"   # <- your user id    (default: 1000)
+    #  PGID: "100"    # <- your group id   (default: 1000)
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-qO", "-", "http://127.0.0.1:3000/"]

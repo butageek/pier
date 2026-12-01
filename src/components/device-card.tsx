@@ -24,7 +24,18 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { formatBytes, formatUptime, osLabel, timeAgo } from "@/lib/format";
+import { safeHref } from "@/lib/url";
 import type { ContainerStatus, DeviceScanInfo, DeviceStatus, PveGuestStatus, SafeDevice } from "@/lib/types";
+
+function parseDeviceInfo(raw: string | null | undefined): DeviceScanInfo {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as DeviceScanInfo) : {};
+  } catch {
+    return {};
+  }
+}
 
 function Bar({ pct, label }: { pct: number | null; label: string }) {
   const v = pct == null ? 0 : Math.min(pct, 100);
@@ -163,7 +174,7 @@ function CursorPopup({
           <div
             ref={popupRef}
             onMouseEnter={cancelHide}
-            onMouseLeave={scheduleHide}
+            onMouseLeave={pinned ? undefined : scheduleHide}
             className="fixed z-50 max-h-80 w-72 animate-in fade-in-0 zoom-in-95 overflow-y-auto rounded-lg border border-border bg-popover p-2 text-popover-foreground shadow-xl duration-100"
             style={{ left, top }}
           >
@@ -187,6 +198,7 @@ function GuestRow({
   /** Discovered web endpoint for this guest (if any) — makes the name clickable. */
   href?: string;
 }) {
+  const link = safeHref(href);
   const running = guest.status === "running";
   const title = running
     ? `CPU ${guest.cpuPct ?? "—"}% · RAM ${formatBytes(guest.memBytes)} / ${formatBytes(guest.memMaxBytes)} · up ${formatUptime(guest.uptimeSec)}`
@@ -198,11 +210,11 @@ function GuestRow({
       ) : (
         <Monitor className="size-3 shrink-0 text-muted-foreground" />
       )}
-      {href ? (
+      {link ? (
         <a
-          href={href}
+          href={link}
           target="_blank"
-          rel="noreferrer"
+          rel="noopener noreferrer"
           className="inline-flex min-w-0 items-center gap-1 font-medium text-primary hover:underline"
         >
           <span className="truncate">{guest.name}</span>
@@ -230,6 +242,7 @@ function GuestRow({
  *  dot, name (clickable when an endpoint was discovered), live CPU/RAM% on
  *  the right ("—" on agents that predate per-container stats). */
 function ContainerRow({ container, href }: { container: ContainerStatus; href?: string }) {
+  const link = safeHref(href);
   const running = container.state === "running";
   const title = running
     ? `CPU ${container.cpuPct ?? "—"}% · RAM ${container.memPct ?? "—"}% · ${container.image}`
@@ -237,11 +250,11 @@ function ContainerRow({ container, href }: { container: ContainerStatus; href?: 
   return (
     <div className="flex items-center gap-2 text-xs" title={title}>
       <Container className="size-3 shrink-0 text-muted-foreground" />
-      {href ? (
+      {link ? (
         <a
-          href={href}
+          href={link}
           target="_blank"
-          rel="noreferrer"
+          rel="noopener noreferrer"
           className="inline-flex min-w-0 items-center gap-1 font-medium text-primary hover:underline"
         >
           <span className="truncate">{container.name}</span>
@@ -299,7 +312,7 @@ export function DeviceCard({
   onReorderOver?: (device: SafeDevice, at: number) => void;
   onReorderEnd?: () => void;
 }) {
-  const info = JSON.parse(device.info || "{}") as DeviceScanInfo;
+  const info = parseDeviceInfo(device.info);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const isPve = device.type === "proxmox";
   const online = status?.online ?? true;

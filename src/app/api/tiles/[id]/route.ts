@@ -3,6 +3,7 @@ import { guardRoute } from "@/lib/api";
 import { getDb } from "@/lib/db";
 import { enrichTiles } from "@/lib/tiles";
 import { gcUploadIcon } from "@/lib/uploads";
+import { normalizeTileUrl } from "@/lib/url";
 import type { Tile } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -31,7 +32,28 @@ async function updateTile(req: Request, ctx: Ctx) {
 
   const updates: Record<string, unknown> = {};
   for (const key of EDITABLE) {
-    if (key in body) updates[key] = String(body[key] ?? "").trim();
+    if (!(key in body)) continue;
+    if (key === "sort_order") {
+      const n = Number(body[key]);
+      if (!Number.isInteger(n)) {
+        return NextResponse.json({ error: "sort_order must be an integer" }, { status: 400 });
+      }
+      updates.sort_order = n;
+      continue;
+    }
+    const val = String(body[key] ?? "").trim();
+    if (key === "title" && !val) {
+      return NextResponse.json({ error: "Title is required" }, { status: 400 });
+    }
+    if (key === "url") {
+      const normalized = normalizeTileUrl(val);
+      if (!normalized) {
+        return NextResponse.json({ error: "URL must be a valid http://, https://, or mailto: link" }, { status: 400 });
+      }
+      updates.url = normalized;
+      continue;
+    }
+    updates[key] = val;
   }
   // hidden is a boolean flag, not a trimmed string.
   if ("hidden" in body) updates.hidden = body.hidden ? 1 : 0;

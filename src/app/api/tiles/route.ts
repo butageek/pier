@@ -3,6 +3,7 @@ import { guardRoute } from "@/lib/api";
 import { getDb } from "@/lib/db";
 import { resolveIcon } from "@/lib/icons";
 import { enrichTiles } from "@/lib/tiles";
+import { normalizeTileUrl } from "@/lib/url";
 import type { Tile } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -29,10 +30,13 @@ async function createTile(req: Request) {
   if (!body) return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
 
   const title = String(body.title ?? "").trim();
-  let url = String(body.url ?? "").trim();
+  const rawUrl = String(body.url ?? "").trim();
   if (!title) return NextResponse.json({ error: "Title is required" }, { status: 400 });
-  if (!url) return NextResponse.json({ error: "URL is required" }, { status: 400 });
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url) && !url.startsWith("mailto:")) url = `http://${url}`;
+  if (!rawUrl) return NextResponse.json({ error: "URL is required" }, { status: 400 });
+  const url = normalizeTileUrl(rawUrl);
+  if (!url) {
+    return NextResponse.json({ error: "URL must be a valid http://, https://, or mailto: link" }, { status: 400 });
+  }
 
   const description = String(body.description ?? "").trim();
   const group = String(body.group ?? "").trim();

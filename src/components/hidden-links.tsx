@@ -47,17 +47,29 @@ export function HiddenLinks({
   const showAll = async () => {
     const ids = tiles.map((t) => t.id);
     setBusy((s) => new Set([...s, ...ids]));
-    await Promise.allSettled(
-      ids.map((id) =>
-        fetch(`/api/tiles/${id}`, {
-          method: "PATCH",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ hidden: false }),
+    try {
+      const results = await Promise.allSettled(
+        ids.map(async (id) => {
+          const res = await fetch(`/api/tiles/${id}`, {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ hidden: false }),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
         })
-      )
-    );
-    toast.success("All hidden links restored");
-    onChanged();
+      );
+      const failed = results.filter((r) => r.status === "rejected").length;
+      if (failed === 0) toast.success("All hidden links restored");
+      else if (failed === ids.length) toast.error("Failed to restore hidden links");
+      else toast.warning(`Restored ${ids.length - failed} of ${ids.length} links`);
+      onChanged();
+    } finally {
+      setBusy((s) => {
+        const n = new Set(s);
+        for (const id of ids) n.delete(id);
+        return n;
+      });
+    }
   };
 
   return (

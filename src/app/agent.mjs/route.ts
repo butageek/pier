@@ -1,8 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { NextResponse } from "next/server";
+import { guardRoute } from "@/lib/api";
 
 export const dynamic = "force-dynamic";
+
+export const GET = () => guardRoute(serveAgent);
 
 /**
  * Serve the pier-agent script so servers can deploy it without cloning the
@@ -10,7 +13,7 @@ export const dynamic = "force-dynamic";
  *
  *   wget -qO agent.mjs http://<pier-host>:3000/agent.mjs
  */
-export async function GET() {
+async function serveAgent() {
   try {
     const file = path.join(process.cwd(), "agent", "index.mjs");
     const source = fs.readFileSync(file, "utf8");

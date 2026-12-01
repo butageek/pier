@@ -36,7 +36,7 @@ COPY --from=build --chown=node:node /app/public ./public
 RUN mkdir -p /app/data && chown node:node /app/data
 
 # Runs as root ONLY so the entrypoint can chown the data volume; it drops to
-# node (100:100) — or PUID:PGID — before exec'ing the server.
+# node (1000:1000) — or PUID:PGID — before exec'ing the server.
 ENTRYPOINT ["docker-entrypoint.sh"]
 EXPOSE 3000
 VOLUME /app/data

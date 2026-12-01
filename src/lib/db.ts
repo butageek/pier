@@ -71,6 +71,8 @@ function open(): Database.Database {
   }
   try {
     db.pragma("journal_mode = WAL");
+    db.pragma("foreign_keys = ON");
+    db.pragma("busy_timeout = 5000");
     db.exec(`
     CREATE TABLE IF NOT EXISTS tiles (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

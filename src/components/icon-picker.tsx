@@ -22,12 +22,16 @@ type Result = { slug: string; url: string };
 const CDN = "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons@main/png";
 const UPLOAD_PREFIX = "upload:";
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
+const BUILTIN_ICONS: Record<string, string> = {
+  pier: "/pier.png",
+};
 
-/** Preview URL for any icon value — a dashboard-icons slug or an upload. */
+/** Preview URL for any icon value — a built-in, dashboard-icons slug, or an upload. */
 function iconValueUrl(value: string): string {
-  return value.startsWith(UPLOAD_PREFIX)
-    ? `/api/icons/file/${value.slice(UPLOAD_PREFIX.length)}`
-    : `${CDN}/${value}.png`;
+  if (value.startsWith(UPLOAD_PREFIX)) {
+    return `/api/icons/file/${value.slice(UPLOAD_PREFIX.length)}`;
+  }
+  return BUILTIN_ICONS[value] ?? `${CDN}/${value}.png`;
 }
 
 function InitialsFallback({ label }: { label: string }) {
@@ -40,15 +44,15 @@ function InitialsFallback({ label }: { label: string }) {
 }
 
 export function IconPreview({ slug, url, label }: { slug?: string; url?: string | null; label: string }) {
-  const [failed, setFailed] = useState(false);
-  if (!url || failed) return <InitialsFallback label={label} />;
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  if (!url || failedUrl === url) return <InitialsFallback label={label} />;
   return (
     <img
       src={url}
       alt={slug ?? label}
       className="size-full rounded-lg object-contain p-1"
       loading="lazy"
-      onError={() => setFailed(true)}
+      onError={() => setFailedUrl(url)}
     />
   );
 }
@@ -64,15 +68,18 @@ export function IconPicker({ value, onChange, matchHints }: Props) {
   const boxRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
+  const hintsKey = matchHints.filter(Boolean).slice(0, 3).join("\0");
+
   useEffect(() => {
     let cancelled = false;
     const t = setTimeout(async () => {
       const qs = new URLSearchParams();
       if (query.trim()) qs.set("q", query.trim());
-      else for (const h of matchHints.filter(Boolean).slice(0, 3)) qs.append("hint", h);
+      else if (hintsKey) for (const h of hintsKey.split("\0")) qs.append("hint", h);
       try {
         const res = await fetch(`/api/icons?${qs.toString()}`);
-        const data = await res.json();
+        if (!res.ok) return;
+        const data = await readJson<{ results?: Result[]; match?: Result | null }>(res);
         if (cancelled) return;
         if (query.trim()) {
           setResults((data.results ?? []).slice(0, 24));
@@ -89,7 +96,7 @@ export function IconPicker({ value, onChange, matchHints }: Props) {
       cancelled = true;
       clearTimeout(t);
     };
-  }, [query, matchHints]);
+  }, [query, hintsKey]);
 
   useEffect(() => {
     const onClick = (e: MouseEvent) => {

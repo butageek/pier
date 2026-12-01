@@ -18,7 +18,7 @@
  *   GET /stats       live CPU/RAM/load sampled from the host    (auth)
  *   GET /container-stats  per-container CPU%/RAM (needs 2 polls) (auth)
  *
- * Auth: X-Pier-Key header or ?key= — constant-time compared with PIER_KEY.
+ * Auth: X-Pier-Key header — constant-time compared with PIER_KEY.
  */
 import http from "node:http";
 import os from "node:os";
@@ -26,6 +26,7 @@ import fs from "node:fs";
 import crypto from "node:crypto";
 
 const PORT = Number(process.env.PORT || 8080);
+const HOST = process.env.HOST || undefined;
 const KEY = process.env.PIER_KEY || "";
 const DOCKER_SOCKET = process.env.DOCKER_SOCKET || "/var/run/docker.sock";
 
@@ -38,8 +39,8 @@ if (!KEY) {
 // auth
 // ---------------------------------------------------------------------------
 function authorized(req) {
-  const url = new URL(req.url, "http://localhost");
-  const provided = String(req.headers["x-pier-key"] || url.searchParams.get("key") || "");
+  const header = req.headers["x-pier-key"];
+  const provided = Array.isArray(header) ? header[0] ?? "" : String(header ?? "");
   const a = Buffer.from(provided);
   const b = Buffer.from(KEY);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
@@ -79,7 +80,8 @@ async function cpuPctOver(windowMs = 300) {
   const t2 = sample();
   let idle = 0;
   let total = 0;
-  for (let i = 0; i < t1.length; i++) {
+  const count = Math.min(t1.length, t2.length);
+  for (let i = 0; i < count; i++) {
     const d = {
       user: t2[i].user - t1[i].user,
       nice: t2[i].nice - t1[i].nice,
@@ -175,33 +177,52 @@ async function dockerContainers() {
 // ---------------------------------------------------------------------------
 const containerCpuPrev = new Map(); // id -> { total, system }
 
+async function mapConcurrent(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (next < items.length) {
+        const idx = next++;
+        results[idx] = await fn(items[idx]);
+      }
+    })
+  );
+  return results;
+}
+
 async function dockerContainerStats() {
   const containers = await dockerContainers();
   if (containers === null) return null;
-  const stats = await Promise.all(
-    containers.map(async (c) => {
-      let s;
-      try {
-        s = await dockerGet(`/containers/${c.id}/stats?stream=false`, 5000);
-      } catch {
-        return { id: c.id, cpuPct: null, memBytes: null, memLimitBytes: null };
-      }
-      const cpu = s.cpu_stats?.cpu_usage?.total_usage ?? null;
-      const system = s.cpu_stats?.system_cpu_usage ?? null;
-      const cpus = s.cpu_stats?.online_cpus ?? s.cpu_stats?.cpu_usage?.percpu_usage?.length ?? 1;
-      // docker stats subtracts kernel cache from memory usage (cgroup v1/v2).
-      const m = s.memory_stats ?? {};
-      const memBytes = m.usage != null ? m.usage - (m.stats?.inactive_file ?? m.stats?.cache ?? 0) : null;
-      const memLimitBytes = m.limit ?? null;
-      let cpuPct = null;
-      const prev = containerCpuPrev.get(c.id);
-      if (prev && cpu != null && system != null && system > prev.system && cpu >= prev.total) {
-        cpuPct = Math.round(((cpu - prev.total) / (system - prev.system)) * cpus * 1000) / 10;
-      }
-      containerCpuPrev.set(c.id, { total: cpu, system });
-      return { id: c.id, cpuPct, memBytes, memLimitBytes };
-    })
-  );
+  const stats = await mapConcurrent(containers, 8, async (c) => {
+    if (c.state !== "running") {
+      containerCpuPrev.delete(c.id);
+      return { id: c.id, cpuPct: null, memBytes: null, memLimitBytes: null };
+    }
+    let s;
+    try {
+      // one-shot=true returns immediately instead of blocking 1s inside Docker
+      // for a second internal sample (we compute deltas across polls ourselves).
+      s = await dockerGet(`/containers/${c.id}/stats?stream=false&one-shot=true`, 5000);
+    } catch {
+      return { id: c.id, cpuPct: null, memBytes: null, memLimitBytes: null };
+    }
+    const cpu = s.cpu_stats?.cpu_usage?.total_usage ?? null;
+    const system = s.cpu_stats?.system_cpu_usage ?? null;
+    const cpus = s.cpu_stats?.online_cpus ?? s.cpu_stats?.cpu_usage?.percpu_usage?.length ?? 1;
+    // docker stats subtracts kernel cache from memory usage (cgroup v1/v2).
+    const m = s.memory_stats ?? {};
+    const memBytes =
+      m.usage != null ? Math.max(0, m.usage - (m.stats?.inactive_file ?? m.stats?.cache ?? 0)) : null;
+    const memLimitBytes = m.limit ?? null;
+    let cpuPct = null;
+    const prev = containerCpuPrev.get(c.id);
+    if (prev && cpu != null && system != null && system > prev.system && cpu >= prev.total) {
+      cpuPct = Math.round(((cpu - prev.total) / (system - prev.system)) * cpus * 1000) / 10;
+    }
+    containerCpuPrev.set(c.id, { total: cpu, system });
+    return { id: c.id, cpuPct, memBytes, memLimitBytes };
+  });
   // Forget containers that no longer exist.
   const live = new Set(containers.map((c) => c.id));
   for (const id of containerCpuPrev.keys()) if (!live.has(id)) containerCpuPrev.delete(id);
@@ -216,12 +237,17 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(code, { "content-type": "application/json" });
     res.end(JSON.stringify(data));
   };
-  const path = (req.url ?? "/").split("?")[0];
-
-  if (path === "/health") return send(200, { ok: true, agent: "pier" });
-  if (!authorized(req)) return send(401, { error: "unauthorized" });
 
   try {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      return send(405, { error: "method not allowed" });
+    }
+
+    const path = (req.url ?? "/").split("?")[0];
+
+    if (path === "/health") return send(200, { ok: true, agent: "pier" });
+    if (!authorized(req)) return send(401, { error: "unauthorized" });
+
     if (path === "/info") {
       const mem = readMem();
       return send(200, {
@@ -265,6 +291,6 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => {
-  console.log(`pier-agent listening on :${PORT} (docker socket: ${DOCKER_SOCKET})`);
+server.listen(PORT, HOST, () => {
+  console.log(`pier-agent listening on ${HOST ?? ""}:${PORT} (docker socket: ${DOCKER_SOCKET})`);
 });

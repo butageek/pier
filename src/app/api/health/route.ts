@@ -20,12 +20,12 @@ const TTL_MS = 60_000;
 const TIMEOUT_MS = 5_000;
 const CONCURRENCY = 8;
 
-type Entry = { at: number; health: TileHealth };
+type Entry = { at: number; url: string; health: TileHealth };
 
 // Survives dev hot-reload like the db singleton.
 const globalForHealth = globalThis as unknown as {
   pierHealthCache?: Map<number, Entry>;
-  pierHealthInflight?: Map<number, Promise<TileHealth>>;
+  pierHealthInflight?: Map<string, Promise<TileHealth>>;
 };
 const cache = (globalForHealth.pierHealthCache ??= new Map());
 const inflight = (globalForHealth.pierHealthInflight ??= new Map());
@@ -71,16 +71,17 @@ function probe(url: string, timeoutMs = 5000): Promise<TileHealth> {
   });
 }
 
-/** Dedup concurrent probes of the same tile (multiple tabs / poll overlap). */
+/** Dedup concurrent probes of the same tile+url (multiple tabs / poll overlap). */
 function check(id: number, url: string): Promise<TileHealth> {
-  const running = inflight.get(id);
+  const key = `${id}|${url}`;
+  const running = inflight.get(key);
   if (running) return running;
-  const p = probe(url, TIMEOUT_MS).finally(() => inflight.delete(id));
-  inflight.set(id, p);
+  const p = probe(url, TIMEOUT_MS).finally(() => inflight.delete(key));
+  inflight.set(key, p);
   return p;
 }
 
-export async function linkHealth() {
+async function linkHealth() {
   const tiles = getDb()
     .prepare("SELECT id, url FROM tiles WHERE hidden = 0")
     .all() as { id: number; url: string }[];
@@ -94,7 +95,7 @@ export async function linkHealth() {
   const queue: { id: number; url: string }[] = [];
   for (const t of targets) {
     const hit = cache.get(t.id);
-    if (hit && Date.now() - hit.at < TTL_MS) health.set(t.id, hit.health);
+    if (hit && hit.url === t.url && Date.now() - hit.at < TTL_MS) health.set(t.id, hit.health);
     else queue.push(t);
   }
 
@@ -103,7 +104,7 @@ export async function linkHealth() {
     Array.from({ length: Math.min(CONCURRENCY, queue.length) }, async () => {
       for (let t = queue.shift(); t; t = queue.shift()) {
         const h = await check(t.id, t.url);
-        cache.set(t.id, { at: Date.now(), health: h });
+        cache.set(t.id, { at: Date.now(), url: t.url, health: h });
         health.set(t.id, h);
       }
     })

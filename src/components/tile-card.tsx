@@ -1,7 +1,6 @@
 /* eslint-disable @next/next/no-img-element */
 "use client";
 
-import Link from "next/link";
 import { useState, type DragEvent } from "react";
 import { GripVertical } from "lucide-react";
 import { toast } from "sonner";
@@ -14,6 +13,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { IconPreview } from "@/components/icon-picker";
+import { copyToClipboard } from "@/lib/clipboard";
+import { safeHref } from "@/lib/url";
 import type { EnrichedTile } from "@/lib/tiles";
 import type { TileHealth } from "@/lib/types";
 import type { ConcreteTheme } from "@/lib/theme";
@@ -28,13 +29,10 @@ const DOT_CLASS: Record<DotState, string> = {
   idle: "bg-zinc-600",
 };
 
-/**
- * One status dot per card, combining container state with endpoint reachability.
- * Containers: green = running + reachable, amber = running but the endpoint
- * isn't responding, gray = stopped. Manual links: green = reachable,
- * red = unreachable, gray = checking. Hover spells out the details.
- */
-function StatusDot({ tile, health }: { tile: EnrichedTile; health?: TileHealth }) {
+function computeStatus(
+  tile: EnrichedTile,
+  health?: TileHealth
+): { state: DotState; title: string; ms: number | null; stopped: boolean } | null {
   const stopped = tile.auto && !!tile.container_state && tile.container_state !== "running";
   if (!tile.auto && health === undefined) return null; // nothing probed (e.g. mailto:)
 
@@ -61,21 +59,34 @@ function StatusDot({ tile, health }: { tile: EnrichedTile; health?: TileHealth }
     title = `unreachable · ${health.error ?? "no response"}`;
   }
 
-  if (state === "up" && health?.ms != null) {
+  return { state, title, ms: state === "up" ? (health?.ms ?? null) : null, stopped };
+}
+
+/**
+ * One status dot per card, combining container state with endpoint reachability.
+ * Containers: green = running + reachable, amber = running but the endpoint
+ * isn't responding, gray = stopped. Manual links: green = reachable,
+ * red = unreachable, gray = checking. Hover spells out the details.
+ */
+function StatusDot({ tile, health }: { tile: EnrichedTile; health?: TileHealth }) {
+  const info = computeStatus(tile, health);
+  if (!info) return null;
+
+  if (info.state === "up" && info.ms != null) {
     return (
       <span
-        title={title}
+        title={info.title}
         className="inline-flex items-center gap-1 rounded bg-emerald-500/10 border border-emerald-500/20 px-1.5 py-0.5 text-[10px] font-mono font-medium text-emerald-400 shrink-0"
       >
         <span className="size-1.5 rounded-full bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.8)]" />
-        <span>{health.ms}ms</span>
+        <span>{info.ms}ms</span>
       </span>
     );
   }
 
   return (
-    <span className="flex items-center shrink-0" title={title}>
-      <span className={`size-2 rounded-full ${DOT_CLASS[state]}`} />
+    <span className="flex items-center shrink-0" title={info.title}>
+      <span className={`size-2 rounded-full ${DOT_CLASS[info.state]}`} />
     </span>
   );
 }
@@ -112,8 +123,11 @@ export function TileCard({
   onReorderOver?: (tile: EnrichedTile, at: number) => void;
   onReorderEnd?: () => void;
 }) {
-  const [imgFailed, setImgFailed] = useState(false);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const imgFailed = !!tile.iconUrl && failedUrl === tile.iconUrl;
   const stopped = tile.auto && tile.container_state && tile.container_state !== "running";
+  const statusInfo = computeStatus(tile, health);
+  const href = safeHref(tile.url);
 
   // dragenter fires on arrival; dragover keeps firing while hovered, resolving
   // the hover once the swap cooldown ends.
@@ -141,7 +155,7 @@ export function TileCard({
           alt={tile.title}
           className="size-full object-contain"
           loading="lazy"
-          onError={() => setImgFailed(true)}
+          onError={() => setFailedUrl(tile.iconUrl)}
         />
       ) : (
         <IconPreview url={null} label={tile.title} />
@@ -153,6 +167,36 @@ export function TileCard({
 
   if (theme === "opal-glass") {
     // Opal Glass — frosted milk-glass bento capsule (compact horizontal)
+    const opalDot =
+      statusInfo?.state === "up"
+        ? "bg-emerald-500"
+        : statusInfo?.state === "warn"
+          ? "bg-amber-500"
+          : statusInfo?.state === "down"
+            ? "bg-rose-500"
+            : "bg-slate-400";
+    const opalText =
+      statusInfo?.state === "down"
+        ? "text-rose-600"
+        : statusInfo?.state === "warn"
+          ? "text-amber-700"
+          : statusInfo?.state === "idle"
+            ? "text-slate-500"
+            : "text-[#0284c7]";
+    const opalLabel = !statusInfo
+      ? null
+      : statusInfo.state === "up"
+        ? statusInfo.ms != null
+          ? `${statusInfo.ms}ms`
+          : "up"
+        : statusInfo.state === "warn"
+          ? "unreachable"
+          : statusInfo.state === "down"
+            ? "down"
+            : statusInfo.stopped
+              ? tile.container_state
+              : "checking";
+
     content = (
       <div className="flex items-center h-full gap-3.5 p-3.5">
         {renderIcon(
@@ -165,10 +209,18 @@ export function TileCard({
             <span className="truncate text-sm font-bold tracking-tight text-[#0f172a] transition-colors group-hover:text-[#0284c7]">
               {tile.title}
             </span>
-            <div className="inline-flex items-center gap-1 text-[9px] font-bold text-[#0284c7] bg-white/85 border border-white/95 px-1.5 py-0.2 rounded-full shadow-[0_2px_8px_rgba(100,115,145,0.1),inset_0_1px_1px_#ffffff] shrink-0">
-              <span className="size-1.5 rounded-full bg-emerald-500" />
-              <span>{health?.ms ? `${health.ms}ms` : "ready"}</span>
-            </div>
+            {statusInfo && opalLabel && (
+              <div
+                title={statusInfo.title}
+                className={cn(
+                  "inline-flex items-center gap-1 text-[9px] font-bold bg-white/85 border border-white/95 px-1.5 py-0.2 rounded-full shadow-[0_2px_8px_rgba(100,115,145,0.1),inset_0_1px_1px_#ffffff] shrink-0",
+                  opalText
+                )}
+              >
+                <span className={cn("size-1.5 rounded-full", opalDot)} />
+                <span>{opalLabel}</span>
+              </div>
+            )}
           </div>
           <div className="flex items-center gap-2 mt-0.5">
             {tile.group_name && (
@@ -185,6 +237,36 @@ export function TileCard({
     );
   } else if (theme === "monokai-synth") {
     // Monokai Synth — terminal telemetry card (compact horizontal)
+    const synthDot =
+      statusInfo?.state === "up"
+        ? "bg-[#a9dc76]"
+        : statusInfo?.state === "warn"
+          ? "bg-[#ffd866]"
+          : statusInfo?.state === "down"
+            ? "bg-[#ff6188]"
+            : "bg-[#939293]";
+    const synthBadge =
+      statusInfo?.state === "up"
+        ? "text-[#a9dc76] bg-[#a9dc7618] border-[#a9dc7644]"
+        : statusInfo?.state === "warn"
+          ? "text-[#ffd866] bg-[#ffd86618] border-[#ffd86644]"
+          : statusInfo?.state === "down"
+            ? "text-[#ff6188] bg-[#ff618818] border-[#ff618844]"
+            : "text-[#939293] bg-[#93929318] border-[#93929344]";
+    const synthLabel = !statusInfo
+      ? null
+      : statusInfo.state === "up"
+        ? statusInfo.ms != null
+          ? `${statusInfo.ms}ms`
+          : "UP"
+        : statusInfo.state === "warn"
+          ? "WARN"
+          : statusInfo.state === "down"
+            ? "DOWN"
+            : statusInfo.stopped
+              ? tile.container_state.toUpperCase()
+              : "...";
+
     content = (
       <div className="flex items-center h-full gap-3.5 p-3.5 font-mono">
         {renderIcon(
@@ -197,10 +279,18 @@ export function TileCard({
             <span className="truncate text-sm font-bold text-[#fcfcfa] transition-colors group-hover:text-[#78dce8]">
               {tile.title}
             </span>
-            <div className="inline-flex items-center gap-1 text-[9px] font-bold text-[#ff6188] bg-[#ff618818] border border-[#ff618844] px-1.5 py-0.2 rounded-md shrink-0">
-              <span className="size-1.5 rounded-full bg-[#a9dc76]" />
-              <span>{health?.ms ? `${health.ms}ms` : "RDY"}</span>
-            </div>
+            {statusInfo && synthLabel && (
+              <div
+                title={statusInfo.title}
+                className={cn(
+                  "inline-flex items-center gap-1 text-[9px] font-bold border px-1.5 py-0.2 rounded-md shrink-0",
+                  synthBadge
+                )}
+              >
+                <span className={cn("size-1.5 rounded-full", synthDot)} />
+                <span>{synthLabel}</span>
+              </div>
+            )}
           </div>
           <div className="flex items-center gap-2 mt-0.5">
             {tile.group_name && (
@@ -267,16 +357,23 @@ export function TileCard({
             <div className="truncate text-xs text-muted-foreground">{tile.url}</div>
           </div>
         </div>
-      ) : (
-        <Link
-          href={tile.url}
+      ) : href ? (
+        <a
+          href={href}
           target="_blank"
-          rel="noreferrer"
+          rel="noopener noreferrer"
           data-tile-card=""
           className="theme-card block h-full rounded-xl border border-border/70 bg-card/90 backdrop-blur-sm transition-all duration-200 hover:-translate-y-0.5 hover:border-primary/40 hover:bg-card hover:shadow-md hover:shadow-primary/5"
         >
           {content}
-        </Link>
+        </a>
+      ) : (
+        <div
+          data-tile-card=""
+          className="theme-card block h-full rounded-xl border border-border/70 bg-card/90 backdrop-blur-sm"
+        >
+          {content}
+        </div>
       )}
 
       {!reordering && (
@@ -295,9 +392,9 @@ export function TileCard({
           <DropdownMenuContent align="end" className="w-36">
             <DropdownMenuItem onClick={() => onEdit(tile)}>Edit</DropdownMenuItem>
             <DropdownMenuItem
-              onClick={() => {
-                navigator.clipboard.writeText(tile.url);
-                toast.success(`Copied "${tile.title}" URL`);
+              onClick={async () => {
+                if (await copyToClipboard(tile.url)) toast.success(`Copied "${tile.title}" URL`);
+                else toast.error("Couldn't copy URL");
               }}
             >
               Copy URL

@@ -7,12 +7,12 @@
 # images (gethomepage/homepage, linuxserver/*) solve it the same way: start
 # as root, chown the volume, then drop to an unprivileged user via su-exec.
 #
-# PUID/PGID (default 100:100, the image's `node` user) let you match your
+# PUID/PGID (default 1000:1000, the image's `node` user) let you match your
 # host user so the files in ./data are owned by you on the host as well.
 set -e
 
-PUID="${PUID:-100}"
-PGID="${PGID:-100}"
+PUID="${PUID:-1000}"
+PGID="${PGID:-1000}"
 
 if [ "$(id -u)" = "0" ]; then
   mkdir -p /app/data

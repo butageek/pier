@@ -7,8 +7,17 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
+import { copyToClipboard } from "@/lib/clipboard";
 import { readJson } from "@/lib/fetch";
 import type { SafeDevice } from "@/lib/types";
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function yamlDoubleQuote(value: string): string {
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
 
 type DeviceKind = "docker" | "proxmox";
 
@@ -62,8 +71,11 @@ export function DeviceForm({
   const [showCmd, setShowCmd] = useState(true);
   const [showPveHelp, setShowPveHelp] = useState(true);
 
+  const keyForRun = agentKey ? shellSingleQuote(agentKey) : "<key>";
+  const keyForYaml = agentKey ? yamlDoubleQuote(agentKey) : "<key>";
+
   const runCommand = `docker run -d --name pier-agent --restart unless-stopped \\
-  -e PIER_KEY=${agentKey || "<key>"} -p ${port || "8080"}:8080 \\
+  -e PIER_KEY=${keyForRun} -p ${port || "8080"}:8080 \\
   -v /var/run/docker.sock:/var/run/docker.sock \\
   ghcr.io/butageek/pier-agent`;
 
@@ -75,33 +87,14 @@ export function DeviceForm({
     ports:
       - "${port || "8080"}:8080"
     environment:
-      PIER_KEY: ${agentKey || "<key>"}
+      PIER_KEY: ${keyForYaml}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock`;
 
   const activeCommand = cmdMode === "run" ? runCommand : composeCommand;
 
   const copyCommand = async () => {
-    let ok = false;
-    try {
-      await navigator.clipboard.writeText(activeCommand);
-      ok = true;
-    } catch {
-      // Insecure context (e.g. http://lan-ip) or denied permission — fall back.
-      try {
-        const ta = document.createElement("textarea");
-        ta.value = activeCommand;
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.select();
-        ok = document.execCommand("copy");
-        ta.remove();
-      } catch {
-        ok = false;
-      }
-    }
-    if (ok) {
+    if (await copyToClipboard(activeCommand)) {
       setCopied(true);
       toast.success(cmdMode === "run" ? "docker run command copied" : "Compose file copied");
       setTimeout(() => setCopied(false), 2000);
@@ -190,7 +183,7 @@ export function DeviceForm({
           const noun = mode === "proxmox" ? "guests" : "containers";
           scanNote =
             (scan.containersSeen ?? 0) > 0
-              ? ` — ${scan.containersSeen} ${noun}, +${scan.tilesCreated ?? 0} tiles`
+              ? ` — ${scan.containersSeen} ${noun}, +${scan.tilesCreated ?? 0} links`
               : " — nothing found";
         }
       } catch {

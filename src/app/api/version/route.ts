@@ -12,9 +12,14 @@ export const dynamic = "force-dynamic";
  */
 export const GET = () => guardRoute(pierVersion);
 
+let cachedVersion: string | null = null;
+
 async function pierVersion() {
-  const pkg = JSON.parse(fs.readFileSync(path.join(process.cwd(), "package.json"), "utf8")) as {
-    version?: string;
-  };
-  return NextResponse.json({ version: pkg.version ?? "unknown" });
+  if (cachedVersion === null) {
+    const pkg = JSON.parse(fs.readFileSync(path.join(process.cwd(), "package.json"), "utf8")) as {
+      version?: string;
+    };
+    cachedVersion = pkg.version ?? "unknown";
+  }
+  return NextResponse.json({ version: cachedVersion });
 }

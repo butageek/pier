@@ -2,7 +2,7 @@ import tls from "node:tls";
 import { getDb } from "./db";
 import { agentContainers, agentInfo } from "./agent";
 import { imageCandidates, resolveIcon, iconUrl } from "./icons";
-import { isUploadIcon, uploadIconUrl } from "./uploads";
+import { isUploadIcon, uploadIconUrl, gcUploadIcon } from "./uploads";
 import type { Device, DeviceScanInfo, ScanResult, Tile } from "./types";
 
 export type EnrichedTile = Tile & { iconUrl: string | null; auto: boolean };
@@ -121,7 +121,6 @@ export function reconcileTiles(deviceId: number, groupName: string, entries: Til
     INSERT INTO tiles (title, url, group_name, icon, device_id, container_id, container_image, container_state, sort_order)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1000)
     ON CONFLICT (device_id, container_id, url) WHERE device_id IS NOT NULL AND container_id IS NOT NULL DO UPDATE SET
-      title = excluded.title,
       container_image = excluded.container_image,
       container_state = excluded.container_state,
       group_name = excluded.group_name
@@ -129,28 +128,43 @@ export function reconcileTiles(deviceId: number, groupName: string, entries: Til
   const findExisting = db.prepare(
     "SELECT icon FROM tiles WHERE device_id = ? AND container_id = ? AND url = ?"
   );
+  const selectDeviceTiles = db.prepare("SELECT id, container_id, url, icon FROM tiles WHERE device_id = ?");
+  const del = db.prepare("DELETE FROM tiles WHERE id = ?");
 
   let created = 0;
   let updated = 0;
-  const seenKeys = new Set<string>();
-  for (const e of entries) {
-    seenKeys.add(`${e.containerId}|${e.url}`);
-    const existing = findExisting.get(deviceId, e.containerId, e.url) as { icon: string } | undefined;
-    if (existing) updated++;
-    else created++;
-    upsert.run(e.title, e.url, groupName, existing?.icon || e.icon, deviceId, e.containerId, e.image, e.state);
-  }
+  const prunedIcons: string[] = [];
 
-  // Prune auto tiles whose endpoint no longer exists on this device.
-  const existingRows = db
-    .prepare("SELECT id, container_id, url FROM tiles WHERE device_id = ?")
-    .all(deviceId) as { id: number; container_id: string | null; url: string }[];
-  const gone = existingRows.filter((r) => r.container_id && !seenKeys.has(`${r.container_id}|${r.url}`));
-  const del = db.prepare("DELETE FROM tiles WHERE id = ?");
-  const removeMany = db.transaction((ids: number[]) => ids.forEach((id) => del.run(id)));
-  removeMany(gone.map((r) => r.id));
+  const applyAll = db.transaction(() => {
+    const seenKeys = new Set<string>();
+    for (const e of entries) {
+      seenKeys.add(`${e.containerId}|${e.url}`);
+      const existing = findExisting.get(deviceId, e.containerId, e.url) as { icon: string } | undefined;
+      if (existing) updated++;
+      else created++;
+      upsert.run(e.title, e.url, groupName, existing?.icon || e.icon, deviceId, e.containerId, e.image, e.state);
+    }
 
-  return { created, updated, removed: gone.length };
+    // Prune auto tiles whose endpoint no longer exists on this device.
+    const existingRows = selectDeviceTiles.all(deviceId) as {
+      id: number;
+      container_id: string | null;
+      url: string;
+      icon: string;
+    }[];
+    for (const r of existingRows) {
+      if (r.container_id && !seenKeys.has(`${r.container_id}|${r.url}`)) {
+        del.run(r.id);
+        if (r.icon) prunedIcons.push(r.icon);
+      }
+    }
+  });
+
+  applyAll();
+
+  for (const icon of prunedIcons) gcUploadIcon(icon);
+
+  return { created, updated, removed: prunedIcons.length };
 }
 
 /** Write scan facts + timestamp back to the device row. */

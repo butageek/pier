@@ -3,6 +3,7 @@ import { guardRoute } from "@/lib/api";
 import { getDb } from "@/lib/db";
 import { AgentError, testAgent } from "@/lib/agent";
 import { testProxmox } from "@/lib/proxmox";
+import { validateHttpUrl } from "@/lib/url";
 import type { Device, SafeDevice } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -28,16 +29,17 @@ async function createDevice(req: Request) {
 
   const name = String(body.name ?? "").trim();
   const host = String(body.host ?? "").trim();
-  const agentUrl = String(body.agent_url ?? "").trim();
+  const rawAgentUrl = String(body.agent_url ?? "").trim();
   const agentKey = String(body.agent_key ?? "").trim();
   const type = body.type === "proxmox" ? "proxmox" : "docker";
 
   if (!name || !host) return NextResponse.json({ error: "Name and host are required" }, { status: 400 });
-  if (!agentUrl || !agentKey) {
+  if (!rawAgentUrl || !agentKey) {
     return NextResponse.json({ error: "Agent URL and key are required" }, { status: 400 });
   }
-  if (!/^https?:\/\//.test(agentUrl)) {
-    return NextResponse.json({ error: "Agent URL must start with http:// or https://" }, { status: 400 });
+  const agentUrl = validateHttpUrl(rawAgentUrl);
+  if (!agentUrl) {
+    return NextResponse.json({ error: "Agent URL must be a valid http:// or https:// URL" }, { status: 400 });
   }
 
   if (type === "proxmox" && (!agentKey.includes("@") || !agentKey.includes("="))) {

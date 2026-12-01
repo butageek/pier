@@ -6,6 +6,7 @@ import { ArrowLeft, EyeOff, Palette } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { HiddenLinks } from "@/components/hidden-links";
 import { ThemeSettings } from "@/components/theme-settings";
+import { readJson } from "@/lib/fetch";
 import type { EnrichedTile } from "@/lib/tiles";
 import { cn } from "@/lib/utils";
 
@@ -28,7 +29,8 @@ export default function SettingsPage() {
   const refresh = useCallback(async () => {
     try {
       const res = await fetch("/api/tiles");
-      const data = (await res.json()) as { tiles: EnrichedTile[]; groupOrder: string[] };
+      if (!res.ok) return;
+      const data = await readJson<{ tiles: EnrichedTile[]; groupOrder: string[] }>(res);
       setTiles(data.tiles);
       setGroupOrder(data.groupOrder ?? []);
     } catch {
@@ -42,12 +44,20 @@ export default function SettingsPage() {
     refresh();
     // Which build is running — the first check when a fix "isn't working".
     fetch("/api/version")
-      .then((res) => res.json() as Promise<Version>)
-      .then((d) => setVersion(d.version))
+      .then((res) => (res.ok ? readJson<Version>(res) : null))
+      .then((d) => {
+        if (d?.version) setVersion(d.version);
+      })
       .catch(() => {});
   }, [refresh]);
 
   const hidden = tiles?.filter((t) => t.hidden) ?? null;
+  const groups = [
+    ...new Set([
+      ...groupOrder,
+      ...(tiles ?? []).map((t) => t.group_name).filter(Boolean),
+    ]),
+  ];
 
   return (
     <div className="space-y-6 pb-16">
@@ -104,7 +114,7 @@ export default function SettingsPage() {
             (hidden === null ? (
               <p className="text-sm text-muted-foreground">Loading…</p>
             ) : (
-              <HiddenLinks tiles={hidden} groups={groupOrder} onChanged={refresh} />
+              <HiddenLinks tiles={hidden} groups={groups} onChanged={refresh} />
             ))}
         </div>
       </div>

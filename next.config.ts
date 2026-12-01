@@ -10,6 +10,11 @@ const nextConfig: NextConfig = {
   outputFileTracingIncludes: {
     "/**": ["./node_modules/better-sqlite3/prebuilds/**"],
   },
+  // Never trace local runtime data (SQLite DB with keys, uploaded icons, cache)
+  // into .next/standalone/data during local builds.
+  outputFileTracingExcludes: {
+    "/**": ["./data/**"],
+  },
 };
 
 export default nextConfig;

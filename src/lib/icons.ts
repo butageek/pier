@@ -117,14 +117,13 @@ function writeIndexToDisk(index: IconIndex) {
 }
 
 async function fetchIndexFromGithub(): Promise<IconIndex | null> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 15000);
   try {
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 15000);
     const res = await fetch(TREES_URL, {
       signal: ac.signal,
       headers: { accept: "application/vnd.github+json", "user-agent": "pier-dashboard" },
     });
-    clearTimeout(timer);
     if (!res.ok) return null;
     const tree = (await res.json()) as { truncated?: boolean; tree?: { path: string; type: string }[] };
     if (tree.truncated) return null;
@@ -135,6 +134,8 @@ async function fetchIndexFromGithub(): Promise<IconIndex | null> {
     return slugs.length > 100 ? { fetchedAt: Date.now(), slugs } : null;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -153,12 +154,25 @@ export function normalizeLabel(input: string): string {
 
 /** Base name(s) to try from a docker image reference: last path segment first. */
 export function imageCandidates(image: string): string[] {
-  const noTag = image.split(/[@:]/)[0];
-  const noRegistry = noTag.includes("/") && !noTag.split("/")[0].includes(".") ? noTag : noTag.split("/").slice(1).join("/");
-  const segments = noRegistry.split("/").filter(Boolean).filter((s) => s !== "library");
+  const noDigest = image.split("@")[0];
+  const lastSlash = noDigest.lastIndexOf("/");
+  const lastColon = noDigest.lastIndexOf(":");
+  // Strip ":tag" only when ":" occurs after the last "/" (so registry ports like
+  // "localhost:5000/org/app:v1" are preserved until registry stripping below).
+  const noTag = lastColon > lastSlash ? noDigest.slice(0, lastColon) : noDigest;
+
+  let segments = noTag.split("/").filter(Boolean);
+  if (segments.length > 1) {
+    const first = segments[0];
+    if (first.includes(".") || first.includes(":") || first === "localhost") {
+      segments = segments.slice(1);
+    }
+  }
+  segments = segments.filter((s) => s !== "library");
+
   const last = segments[segments.length - 1] ?? "";
   const full = segments.join("-");
-  return [last, full].filter(Boolean);
+  return [...new Set([last, full].filter(Boolean))];
 }
 
 /**
@@ -176,8 +190,9 @@ export async function resolveIcon(candidates: string[]): Promise<IconMatch | nul
     .map((c) => normalizeLabel(c))
     .filter((c) => c.length >= 2);
 
-  // 1) exact matches (after alias mapping) — built-in icons win over the CDN
-  for (const c of [...normed].reverse()) {
+  // 1) exact matches (after alias mapping) — tried in caller priority order;
+  //    built-in icons win over the CDN.
+  for (const c of normed) {
     for (const cand of [ALIASES[c] ?? c, c]) {
       if (cand in BUILTIN_ICONS || set.has(cand)) return { slug: cand, url: iconUrl(cand) };
     }

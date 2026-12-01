@@ -15,6 +15,7 @@ import { TileCard } from "@/components/tile-card";
 import { TileDialog } from "@/components/tile-dialog";
 import { useFlipReorder } from "@/components/use-flip";
 import { Countdown } from "@/components/use-countdown";
+import { readJson } from "@/lib/fetch";
 import type { EnrichedTile } from "@/lib/tiles";
 import type { DeviceStatus, SafeDevice, TileHealth } from "@/lib/types";
 import {
@@ -150,6 +151,12 @@ export function Dashboard() {
   const tilesRef = useRef<EnrichedTile[] | null>(null);
   const groupOrderRef = useRef<string[]>([]);
   const devicesRef = useRef<SafeDevice[]>([]);
+  const editLayoutRef = useRef(false);
+
+  const setEditLayoutMode = useCallback((next: boolean) => {
+    editLayoutRef.current = next;
+    setEditLayout(next);
+  }, []);
 
   const applyTiles = useCallback((next: EnrichedTile[] | null) => {
     tilesRef.current = next;
@@ -176,7 +183,8 @@ export function Dashboard() {
   const refreshHealth = useCallback(async () => {
     try {
       const res = await fetch("/api/health");
-      const data = (await res.json()) as HealthResponse;
+      if (!res.ok) return;
+      const data = await readJson<HealthResponse>(res);
       setHealth(data.health);
     } catch {
       /* transient */
@@ -186,7 +194,8 @@ export function Dashboard() {
   const refreshTiles = useCallback(async () => {
     try {
       const res = await fetch("/api/tiles");
-      const data = (await res.json()) as TilesResponse;
+      if (!res.ok) return;
+      const data = await readJson<TilesResponse>(res);
       applyTiles(data.tiles);
       applyGroupOrder(data.groupOrder ?? []);
       refreshHealth(); // probe newly added/changed links right away
@@ -196,10 +205,12 @@ export function Dashboard() {
   }, [refreshHealth, applyTiles, applyGroupOrder]);
 
   const refreshStatuses = useCallback(async (devs: SafeDevice[]) => {
+    if (devs.length === 0) return;
     const entries = await Promise.allSettled(
       devs.map(async (d) => {
         const res = await fetch(`/api/devices/${d.id}/status`);
-        return [d.id, (await res.json()) as DeviceStatus] as const;
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return [d.id, await readJson<DeviceStatus>(res)] as const;
       })
     );
     setStatuses((prev) => {
@@ -212,7 +223,8 @@ export function Dashboard() {
   const refreshDevices = useCallback(async () => {
     try {
       const res = await fetch("/api/devices");
-      const data = (await res.json()) as DevicesResponse;
+      if (!res.ok) return;
+      const data = await readJson<DevicesResponse>(res);
       applyDevices(data.devices);
       refreshStatuses(data.devices);
     } catch {
@@ -225,13 +237,16 @@ export function Dashboard() {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     refreshTiles();
     refreshDevices();
-    const tilesTimer = setInterval(refreshTiles, TILES_PERIOD_MS);
+    const tilesTimer = setInterval(() => {
+      // Avoid overwriting in-progress drag reordering while editing layout.
+      if (!editLayoutRef.current) refreshTiles();
+    }, TILES_PERIOD_MS);
     const healthTimer = setInterval(() => {
       refreshHealth();
       setHealthRefreshAt(Date.now() + HEALTH_PERIOD_MS);
     }, HEALTH_PERIOD_MS);
     const statusTimer = setInterval(() => {
-      refreshStatuses(devices);
+      refreshStatuses(devicesRef.current);
       setStatusRefreshAt(Date.now() + STATUS_PERIOD_MS);
     }, STATUS_PERIOD_MS);
     return () => {
@@ -239,19 +254,23 @@ export function Dashboard() {
       clearInterval(healthTimer);
       clearInterval(statusTimer);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshTiles, refreshDevices]);
+  }, [refreshTiles, refreshDevices, refreshHealth, refreshStatuses]);
 
   const scanDevice = useCallback(
     async (device: SafeDevice) => {
       setScanningIds((s) => new Set(s).add(device.id));
       try {
         const res = await fetch(`/api/devices/${device.id}/scan`, { method: "POST" });
-        const data = await res.json();
+        const data = await readJson<{
+          error?: string;
+          containersSeen?: number;
+          tilesCreated?: number;
+          tilesRemoved?: number;
+        }>(res);
         if (!res.ok) throw new Error(data.error ?? "Scan failed");
         const noun = device.type === "proxmox" ? "guests" : "containers";
         toast.success(`Scanned ${device.name}`, {
-          description: `${data.containersSeen} ${noun} · +${data.tilesCreated} new links, ~${data.tilesRemoved} removed`,
+          description: `${data.containersSeen ?? 0} ${noun} · +${data.tilesCreated ?? 0} new links, ~${data.tilesRemoved ?? 0} removed`,
         });
         await Promise.all([refreshTiles(), refreshDevices()]);
       } catch (e) {
@@ -269,11 +288,15 @@ export function Dashboard() {
 
   const removeDevice = useCallback(
     async (device: SafeDevice) => {
-      const res = await fetch(`/api/devices/${device.id}`, { method: "DELETE" });
-      if (res.ok) {
-        toast.success(`Removed ${device.name} and its auto-discovered links`);
-        await Promise.all([refreshTiles(), refreshDevices()]);
-      } else {
+      try {
+        const res = await fetch(`/api/devices/${device.id}`, { method: "DELETE" });
+        if (res.ok) {
+          toast.success(`Removed ${device.name} and its auto-discovered links`);
+          await Promise.all([refreshTiles(), refreshDevices()]);
+        } else {
+          toast.error("Failed to remove device");
+        }
+      } catch {
         toast.error("Failed to remove device");
       }
     },
@@ -284,13 +307,18 @@ export function Dashboard() {
     async (tile: EnrichedTile) => {
       const prev = tilesRef.current;
       if (prev) applyTiles(prev.map((t) => (t.id === tile.id ? { ...t, hidden: 1 } : t)));
-      const res = await fetch(`/api/tiles/${tile.id}`, {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ hidden: true }),
-      });
-      if (res.ok) toast.success(`Hidden "${tile.title}" — restore it in Settings`);
-      else {
+      try {
+        const res = await fetch(`/api/tiles/${tile.id}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ hidden: true }),
+        });
+        if (res.ok) toast.success(`Hidden "${tile.title}" — restore it in Settings`);
+        else {
+          toast.error("Failed to hide link");
+          refreshTiles();
+        }
+      } catch {
         toast.error("Failed to hide link");
         refreshTiles();
       }
@@ -302,8 +330,13 @@ export function Dashboard() {
     async (tile: EnrichedTile) => {
       const prev = tilesRef.current;
       if (prev) applyTiles(prev.filter((t) => t.id !== tile.id));
-      const res = await fetch(`/api/tiles/${tile.id}`, { method: "DELETE" });
-      if (!res.ok) {
+      try {
+        const res = await fetch(`/api/tiles/${tile.id}`, { method: "DELETE" });
+        if (!res.ok) {
+          toast.error("Failed to delete link");
+          refreshTiles();
+        }
+      } catch {
         toast.error("Failed to delete link");
         refreshTiles();
       }
@@ -319,12 +352,17 @@ export function Dashboard() {
 
   const putOrder = useCallback(
     async (url: string, body: Record<string, unknown>, rollback: () => void) => {
-      const res = await fetch(url, {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
+      try {
+        const res = await fetch(url, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (!res.ok) {
+          toast.error("Couldn't save the new layout");
+          rollback();
+        }
+      } catch {
         toast.error("Couldn't save the new layout");
         rollback();
       }
@@ -372,6 +410,7 @@ export function Dashboard() {
   const onGroupDragStart = (name: string) => {
     dragGroupRef.current = name;
     setDragGroup(name);
+    lastSwapAt.current = -Infinity; // first hover responds immediately
   };
 
   const onGroupDragEnter = (target: string, at: number) => {
@@ -435,11 +474,11 @@ export function Dashboard() {
       groups: groupOrderRef.current.slice(),
       deviceIds: devicesRef.current.map((d) => d.id),
     };
-    setEditLayout(true);
+    setEditLayoutMode(true);
   };
 
   const cancelLayoutEdit = () => {
-    setEditLayout(false);
+    setEditLayoutMode(false);
     const snapshot = layoutSnapshotRef.current;
     if (!snapshot) return;
     // Restore the orders as of entering edit mode (items that appeared since
@@ -459,19 +498,22 @@ export function Dashboard() {
 
   const allVisibleGroups = useMemo(() => {
     if (!visible) return [];
-    const set = new Set<string>();
-    for (const t of visible) {
-      if (t.group_name) set.add(t.group_name);
-    }
-    return Array.from(set);
-  }, [visible]);
+    return groupTiles(visible, groupOrder)
+      .map(([name]) => name)
+      .filter(Boolean);
+  }, [visible, groupOrder]);
+
+  // If the selected category disappears (e.g. its last link was hidden/deleted),
+  // seamlessly fall back to "all" rather than stranding on an empty view.
+  const effectiveCategory =
+    activeCategory === "all" || allVisibleGroups.includes(activeCategory) ? activeCategory : "all";
 
   const filteredVisible = useMemo(() => {
     if (!visible) return null;
     if (editLayout) return visible; // when editing layout, always show all to allow complete reordering
     let list = visible;
-    if (activeCategory !== "all") {
-      list = list.filter((t) => (t.group_name || "") === activeCategory);
+    if (effectiveCategory !== "all") {
+      list = list.filter((t) => (t.group_name || "") === effectiveCategory);
     }
     if (searchQuery.trim() !== "") {
       const q = searchQuery.toLowerCase().trim();
@@ -484,7 +526,7 @@ export function Dashboard() {
       );
     }
     return list;
-  }, [visible, editLayout, activeCategory, searchQuery]);
+  }, [visible, editLayout, effectiveCategory, searchQuery]);
 
   const grouped = filteredVisible ? groupTiles(filteredVisible, groupOrder) : [];
   // Page-level actions (Add / layout editing) portal into the site header so
@@ -518,7 +560,7 @@ export function Dashboard() {
               onClick={() => setActiveCategory("all")}
               className={cn(
                 "category-tab-btn inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-all shrink-0 cursor-pointer",
-                activeCategory === "all"
+                effectiveCategory === "all"
                   ? "bg-primary text-primary-foreground shadow-xs font-semibold"
                   : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
               )}
@@ -527,7 +569,7 @@ export function Dashboard() {
               <span
                 className={cn(
                   "rounded-full px-1.5 py-0.2 text-[10px]",
-                  activeCategory === "all"
+                  effectiveCategory === "all"
                     ? "bg-primary-foreground/20 text-primary-foreground"
                     : "bg-background/80 text-muted-foreground"
                 )}
@@ -537,7 +579,7 @@ export function Dashboard() {
             </button>
             {allVisibleGroups.map((g) => {
               const count = visible.filter((t) => t.group_name === g).length;
-              const isActive = activeCategory === g;
+              const isActive = effectiveCategory === g;
               return (
                 <button
                   key={g}
@@ -596,7 +638,7 @@ export function Dashboard() {
         <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border py-12 text-center">
           <p className="text-sm font-medium">No links found</p>
           <p className="max-w-sm text-xs text-muted-foreground">
-            No links match &ldquo;{searchQuery}&rdquo;{activeCategory !== "all" ? ` in category "${activeCategory}"` : ""}.
+            No links match &ldquo;{searchQuery}&rdquo;{effectiveCategory !== "all" ? ` in category "${effectiveCategory}"` : ""}.
           </p>
           <Button
             variant="outline"
@@ -695,9 +737,15 @@ export function Dashboard() {
             <span className="text-slate-400">·</span>
             <span className="text-slate-500 text-[11px]">{visible?.length ?? 0} services in the aura</span>
           </div>
-          <span className="text-[11px] font-semibold text-[#0284c7] bg-white/80 px-2.5 py-0.5 rounded-full border border-white/95 shadow-[inset_0_1px_1px_#ffffff]">
-            ⚡ prismatic telemetry nominal
-          </span>
+          {anyDown ? (
+            <span className="text-[11px] font-semibold text-amber-700 bg-amber-50/90 px-2.5 py-0.5 rounded-full border border-amber-200/90 shadow-[inset_0_1px_1px_#ffffff]">
+              ⚠ degraded services
+            </span>
+          ) : (
+            <span className="text-[11px] font-semibold text-[#0284c7] bg-white/80 px-2.5 py-0.5 rounded-full border border-white/95 shadow-[inset_0_1px_1px_#ffffff]">
+              ⚡ prismatic telemetry nominal
+            </span>
+          )}
         </div>
       )}
 
@@ -711,9 +759,15 @@ export function Dashboard() {
             <span className="text-[#403e41]">|</span>
             <span>{visible?.length ?? 0} ACTIVE SERVICES</span>
           </div>
-          <span className="text-[#ffd866] bg-[#ffd86618] border border-[#ffd86644] px-2.5 py-0.5 rounded-md">
-            [ ALL SYSTEMS NOMINAL ]
-          </span>
+          {anyDown ? (
+            <span className="text-[#ff6188] bg-[#ff618818] border border-[#ff618844] px-2.5 py-0.5 rounded-md">
+              [ DEGRADED SERVICES ]
+            </span>
+          ) : (
+            <span className="text-[#ffd866] bg-[#ffd86618] border border-[#ffd86644] px-2.5 py-0.5 rounded-md">
+              [ ALL SYSTEMS NOMINAL ]
+            </span>
+          )}
         </div>
       )}
 
@@ -871,14 +925,14 @@ export function Dashboard() {
                 <Button
                   size="sm"
                   className="bg-accent-gradient hover:opacity-90 text-white shadow-xs font-semibold"
-                  onClick={() => setEditLayout(false)}
+                  onClick={() => setEditLayoutMode(false)}
                 >
                   <Check data-icon="inline-start" className="size-3.5" /> Done
                 </Button>
               </>
             ) : (
               <>
-                {visible !== null && visible.length > 0 && (
+                {((visible !== null && visible.length > 0) || devices.length > 1) && (
                   <Button variant="outline" size="sm" onClick={startLayoutEdit}>
                     <PencilLine data-icon="inline-start" className="size-3.5" />
                     <span className="hidden sm:inline">Edit layout</span>

@@ -113,7 +113,7 @@ else
     rm -f "$tmp_swap"
     if fallocate -l 2G "$tmp_swap" 2>/dev/null || dd if=/dev/zero of="$tmp_swap" bs=1M count=2048 status=none; then
       chmod 600 "$tmp_swap"
-      if ! swapon "$tmp_swap" 2>/dev/null; then
+      if ! mkswap "$tmp_swap" >/dev/null 2>&1 || ! swapon "$tmp_swap" 2>/dev/null; then
         rm -f "$tmp_swap"
         tmp_swap=""
         log "swap could not be enabled (unsupported filesystem?) — continuing without it"
@@ -133,28 +133,38 @@ else
   PATH="$(dirname "$build_node"):$PATH" npm ci --ignore-scripts --no-audit --no-fund
   PATH="$(dirname "$build_node"):$PATH" npm run build
   cp -r .next/static .next/standalone/.next/static
-  rm -rf node_modules .next/cache # the standalone tree is self-contained
+  cp -r public .next/standalone/public
+  # Flatten standalone output to $stage root (matching the prebuilt bundle layout)
+  # so server.js always runs with cwd=$PIER_DIR and writes SQLite to $PIER_DIR/data.
+  app_tmp="$stage/.standalone-flat"
+  mv .next/standalone "$app_tmp"
+  if [ -d "$stage/node" ]; then mv "$stage/node" "$app_tmp/node"; fi
+  cd /
+  rm -rf "$stage"
+  mv "$app_tmp" "$stage"
 fi
 
-# Carry over the bundled Node runtime and the database from a previous install.
-for keep in node data; do
-  if [ -d "$PIER_DIR/$keep" ]; then mv "$PIER_DIR/$keep" "$stage/$keep"; fi
-done
-
-# --- locate the server entry point (bundle: server.js at root; source: .next) -----
-if [ -f "$stage/server.js" ]; then
-  entry="server.js"
-elif [ -f "$stage/.next/standalone/server.js" ]; then
-  entry=".next/standalone/server.js"
-else
-  die "could not find the Pier server in $stage"
-fi
+[ -f "$stage/server.js" ] || die "could not find server.js in $stage"
+entry="server.js"
 # Bundled Node lands at its final location when the directory below is swapped.
 if [ -z "$NODE_BIN" ]; then NODE_BIN="$PIER_DIR/node/bin/node"; fi
 
-# --- swap into place ----------------------------------------------------------------
+# --- stop service, carry over runtime/data, and swap into place ---------------------
 log "installing to $PIER_DIR"
 systemctl stop pier 2>/dev/null || true
+
+# Carry over bundled Node and SQLite data AFTER stopping Pier so WAL files are
+# quiescent. Also rescue legacy source-build installs that stored data under
+# .next/standalone/data.
+if [ -d "$PIER_DIR/node" ] && [ ! -d "$stage/node" ]; then
+  mv "$PIER_DIR/node" "$stage/node"
+fi
+if [ -d "$PIER_DIR/data" ]; then
+  mv "$PIER_DIR/data" "$stage/data"
+elif [ -d "$PIER_DIR/.next/standalone/data" ]; then
+  mv "$PIER_DIR/.next/standalone/data" "$stage/data"
+fi
+
 if [ -d "$PIER_DIR" ]; then
   old="$PIER_DIR.old.$(date +%s)"
   mv "$PIER_DIR" "$old"

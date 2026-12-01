@@ -57,7 +57,7 @@ const WEB_PORTS = [
   8384, // syncthing
   8686, // lidarr
   8787, // readarr
-  8983, // sonarr
+  8989, // sonarr
   9000, // portainer
   9090, // prometheus / cockpit
   9117, // jackett
@@ -155,17 +155,35 @@ function tcpOpen(host: string, port: number, timeoutMs = 1000): Promise<boolean>
   });
 }
 
+/** Run an async mapper over items with bounded concurrency to avoid fd exhaustion. */
+async function mapConcurrent<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (next < items.length) {
+        const idx = next++;
+        results[idx] = await fn(items[idx]);
+      }
+    })
+  );
+  return results;
+}
+
 /** Probe a running LXC guest's IP for common web ports → http(s) endpoint URLs. */
 async function webEndpointsFor(ip: string): Promise<{ url: string; port: number }[]> {
   // Retry once: a single dropped packet must not cost a tile its link (the
   // reconcile prunes endpoints that don't answer a scan).
-  const open = await Promise.all(
-    WEB_PORTS.map(async (port) => ((await tcpOpen(ip, port)) || (await tcpOpen(ip, port, 1500)) ? port : null))
+  const open = await mapConcurrent(
+    WEB_PORTS,
+    10,
+    async (port) => ((await tcpOpen(ip, port)) || (await tcpOpen(ip, port, 1500)) ? port : null)
   );
   const ports = open.filter((p): p is number => p != null);
-  return Promise.all(
-    ports.map(async (port) => ({ url: `${await detectScheme(ip, port)}://${ip}:${port}`, port }))
-  );
+  return mapConcurrent(ports, 8, async (port) => ({
+    url: `${await detectScheme(ip, port)}://${ip}:${port}`,
+    port,
+  }));
 }
 
 /** IPv4 addresses of a running LXC guest (net0/net1/... interfaces). */
@@ -217,20 +235,17 @@ export async function scanProxmoxDevice(device: Device): Promise<ScanResult> {
     }
   }
 
-  // Running LXC guests: fetch their IPs, probe web ports, match icons — in parallel.
-  const prepared = await Promise.all(
-    active
-      .filter((g) => g.type === "lxc" && g.status === "running")
-      .map(async (g) => {
-        const name = g.name || `CT ${g.vmid}`;
-        const [ips, match] = await Promise.all([
-          lxcIps(device, g.node, g.vmid),
-          resolveIcon([name]),
-        ]);
-        const endpoints = (await Promise.all(ips.map(webEndpointsFor))).flat();
-        return { g, name, match, endpoints };
-      })
-  );
+  // Running LXC guests: fetch their IPs, probe web ports, match icons (bounded concurrency).
+  const runningLxcs = active.filter((g) => g.type === "lxc" && g.status === "running");
+  const prepared = await mapConcurrent(runningLxcs, 4, async (g) => {
+    const name = g.name || `CT ${g.vmid}`;
+    const [ips, match] = await Promise.all([
+      lxcIps(device, g.node, g.vmid),
+      resolveIcon([name]),
+    ]);
+    const endpoints = (await Promise.all(ips.map(webEndpointsFor))).flat();
+    return { g, name, match, endpoints };
+  });
   const entries: TileUpsert[] = [];
   for (const p of prepared) {
     // Direct links to web services inside running LXC guests. Multi-endpoint

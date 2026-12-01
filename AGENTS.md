@@ -28,7 +28,7 @@ ship Node 24 LTS).
   all SQLite N-API prebuilds bundled, so it works on any arch).
   The image starts as root only so `docker-entrypoint.sh` can chown the data
   volume (bind mounts are root-owned by default), then drops to `PUID:PGID`
-  (default 100:100 = node) via su-exec — the official Postgres/Homepage
+  (default 1000:1000 = node) via su-exec — the official Postgres/Homepage
   pattern; `compose.yaml`'s commented `environment:` block documents
   PUID/PGID. API routes are wrapped in `guardRoute`
   (`src/lib/api.ts`) so every error returns JSON; `src/lib/db.ts` adds
