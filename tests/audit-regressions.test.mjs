@@ -6,6 +6,7 @@ import Database from "better-sqlite3";
 import { normalizeTileUrl, validateHttpUrl, urlOrigin, safeHref } from "../src/lib/url.ts";
 import { imageCandidates, resolveIcon, iconUrl } from "../src/lib/icons.ts";
 import { reconcileTilesInDb } from "../src/lib/reconcile.ts";
+import { compareSemver, isNewerVersion } from "../src/lib/version.ts";
 
 test("normalizeTileUrl allows safe web/mail URLs and blocks dangerous schemes", () => {
   assert.equal(normalizeTileUrl("https://git.example.com"), "https://git.example.com");
@@ -231,4 +232,22 @@ test("reconcileTilesInDb preserves hidden state & customizations across containe
   } finally {
     db.close();
   }
+});
+
+test("compareSemver and isNewerVersion handle v-prefixes, multi-digit segments, and prereleases", () => {
+  assert.equal(compareSemver("0.6.2", "0.6.2"), 0);
+  assert.equal(compareSemver("v0.6.2", "0.6.2"), 0);
+  assert.equal(compareSemver("0.6.3", "0.6.2"), 1);
+  assert.equal(compareSemver("0.6.10", "0.6.2"), 1);
+  assert.equal(compareSemver("0.7.0", "0.6.99"), 1);
+  assert.equal(compareSemver("1.0.0", "0.9.9"), 1);
+  assert.equal(compareSemver("0.6.2", "0.6.3"), -1);
+  assert.equal(compareSemver("0.6.3", "0.6.3-rc.1"), 1);
+  assert.equal(compareSemver("0.6.3-rc.1", "0.6.3"), -1);
+
+  assert.equal(isNewerVersion("0.6.2", "0.6.3"), true);
+  assert.equal(isNewerVersion("0.6.2", "v0.7.0"), true);
+  assert.equal(isNewerVersion("0.6.2", "0.6.2"), false);
+  assert.equal(isNewerVersion("0.6.2", "0.6.1"), false);
+  assert.equal(isNewerVersion("0.6.2", null), false);
 });
